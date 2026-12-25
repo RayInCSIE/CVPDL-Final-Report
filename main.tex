@@ -8,79 +8,292 @@
 \usepackage{textcomp}
 \usepackage{xcolor}
 \usepackage[UTF8]{ctex}
-\ctexset{bibname=References}
-\ctexset{figurename=Figure, tablename=Table}
+\ctexset{
+bibname=References,
+figurename=Figure,
+tablename=Table,
+abstractname=Abstract
+}
 \setCJKmainfont{Noto Serif CJK TC}
 \def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
     T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
 \begin{document}
 
 \title{Image Token Pruning\\
-{\footnotesize \textsuperscript{*}
+{\footnotesize
 Enhancing PriorTR with Pre-LLM DPC-KNN and In-LLM FPS Merging
 }
-
-\author{\IEEEauthorblockN{1\textsuperscript{st} 莊正昌}
+}
+\author{
+	\IEEEauthorblockN{莊正昌}
 	\IEEEauthorblockA{B13902015}
 	\and
-	\IEEEauthorblockN{2\textsuperscript{nd} Given Name Surname}
-	\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
-		\textit{name of organization (of Aff.)}\\
-		City, Country \\
-		email address or ORCID}
+	\IEEEauthorblockN{黃崇睿}
+	\IEEEauthorblockA{B13902136}
 	\and
-	\IEEEauthorblockN{3\textsuperscript{rd} Given Name Surname}
-	\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
-		\textit{name of organization (of Aff.)}\\
-		City, Country \\
-		email address or ORCID}
+	\IEEEauthorblockN{黃顗文}
+	\IEEEauthorblockA{R15451002}
 	\and
-	\IEEEauthorblockN{4\textsuperscript{th} Given Name Surname}
-	\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
-		\textit{name of organization (of Aff.)}\\
-		City, Country \\
-		email address or ORCID}
-	\and
-	\IEEEauthorblockN{5\textsuperscript{th} Given Name Surname}
-	\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
-		\textit{name of organization (of Aff.)}\\
-		City, Country \\
-		email address or ORCID}
-	\and
-	\IEEEauthorblockN{6\textsuperscript{th} Given Name Surname}
-	\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
-		\textit{name of organization (of Aff.)}\\
-		City, Country \\
-		email address or ORCID}
+	\IEEEauthorblockN{莊紀勳}
+	\IEEEauthorblockA{R15922052}
 }
 
 \maketitle
 
+\begin{figure*}[t]
+	\centering
+	\includegraphics[width=\textwidth]{./pictures/overview.png}
+	\caption{Overview of our pipeline. DPC-KNN first merges 576 visual tokens into 288
+		before the LLM, PriorTR then retains 36 tokens, and FPS merging appends 28
+		representatives built from high-scoring pruned tokens ($K=64$).}
+	\label{fig:overview}
+\end{figure*}
 \begin{abstract}
-	This document is a model and instructions for \LaTeX.
-	This and the IEEEtran.cls file define the components of your paper [title, text, heads, etc.]. *CRITICAL: Do Not Use Symbols, Special Characters, Footnotes,
-	or Math in Paper Title or Abstract.
+	Vision-language models (VLMs) incur heavy computation and memory cost from
+	visual tokens. Token pruning can alleviate this, but accuracy drops
+	significantly under aggressive pruning. Attention-based hard pruning discards
+	not only redundant tokens but also subtle, task-relevant cues. For example,
+	PriorTR on LLaVA-1.5-7B keeps only 64 of 576 visual tokens and loses 15.8
+	points of POPE recall (63.3 vs.\ 79.1 unpruned). To address both accuracy and
+	efficiency, we propose two iteration-free modules on top of PriorTR. Pre-LLM
+	DPC-KNN merging halves the visual tokens (576 to 288) before the LLM, removing
+	redundant background patches and shortening the early layers. In-LLM FPS
+	merging splits the 64-token budget into 36 retained tokens and 28 merged
+	representatives selected by farthest point sampling with a single assignment
+	step, replacing the iterative K-means used in prior merging variants. Across
+	four benchmarks, our method raises the average retention from 92.75\% to
+	97.02\%, reduces LLM prefill FLOPs by 15.8\% and activation memory by 26.7\%,
+	and keeps prefill latency slightly below PriorTR. Fine-grained OCR (TextVQA)
+	remains the main limitation.
 \end{abstract}
 
-\begin{IEEEkeywords}
-	component, formatting, style, styling, insert
-\end{IEEEkeywords}
-
 \section{Introduction}
-This document is a model and instructions for \LaTeX.
-Please observe the conference page limits.
+The inputs of vision-language models are often dominated by hundreds of visual
+tokens. Take LLaVA-1.5 as an example: it already produces 576 tokens per
+image. Self-attention scales quadratically with sequence length, and the
+feed-forward layers scale linearly, across all 32 layers. The large number of
+tokens incurs heavy computation and VRAM usage, even though most of them are
+redundant background patches or content irrelevant to the question. This has
+motivated many training-free token reduction methods, which require no
+fine-tuning and can be attached to an existing model.
 
-\section{Ease of Use}
+Existing methods can be organized along three axes. They differ in where they
+operate: in the vision encoder, between the encoder and the LLM (Pre-LLM), or
+inside the LLM (In-LLM); in what they score: attention to the instruction,
+similarity or diversity among tokens, or token variation across layers; and in
+how they reduce: pruning discards tokens, while merging averages them into
+retained ones~\cite{zooprune,transprune,vlmpruner}. These choices trade off
+against each other. Attention-based scores keep ``important'' tokens but
+ignore that the kept tokens may be near-duplicates, whereas similarity-based
+scores remove redundancy but are agnostic to the task.
 
-\subsection{Maintaining the Integrity of the Specifications}
+PriorTR~\cite{priortr} is a recent In-LLM, attention-based method that
+corrects the instruction-to-image attention by a prior estimated from a null
+token, and physically prunes to the top-$K$ tokens after an early layer. It is
+simple and fast, but at $K=64$ (a 9:1 reduction on LLaVA-1.5-7B) it retains
+only 92.8\% of the unpruned performance averaged over four benchmarks, and
+just 88.8\% on POPE~\cite{pope}, where recall collapses and the model becomes
+biased toward answering ``no''. We identify two problems. First, being
+attention-based, PriorTR cannot tell redundant tokens apart, so its budget is
+partly spent on near-duplicates. Second, hard pruning permanently removes
+secondary regions that carry object-level evidence. Merging the dropped tokens
+into the retained ones is reported to recover accuracy, but the clustering
+step used in prior merging variants is iterative and erodes the latency
+benefit.
 
-The IEEEtran class file is used to format your paper and style the text. All margins,
-column widths, line spaces, and text fonts are prescribed; please do not
-alter them. You may note peculiarities. For example, the head margin
-measures proportionately more than is customary. This measurement
-and others are deliberate, using specifications that anticipate your paper
-as one part of the entire proceedings, and not as an independent document.
-Please do not revise any of the current designations.
+We address both problems with two training-free, iteration-free modules
+(Fig.~\ref{fig:overview}). First, the Pre-LLM DPC-KNN module merges the 576
+visual tokens into 288 by density-peak clustering before they enter the LLM.
+This removes redundant background early, eases PriorTR's selection pressure
+from 9:1 to 4.5:1, and halves the number of tokens in the early layers, which
+accelerates prefill and lowers peak memory. Second, the In-LLM FPS merging
+module splits the final budget of 64 into 36 tokens retained by PriorTR and 28
+additional tokens, each a score-weighted average of high-scoring pruned tokens
+grouped by farthest point sampling with a single assignment step. These tokens
+are appended to the sequence, so the total length and the KV cache remain the
+same as PriorTR's. The two modules are complementary: the first reduces
+redundancy, and the second recovers information that pruning would otherwise
+lose.
+
+Our main contributions are as follows.
+\begin{itemize}
+	\item \textbf{Diagnosis.} We show that PriorTR's recall collapse under
+	      aggressive pruning ($K=64$) is not explained by its scoring formula,
+	      query aggregation or spatial coverage, using paired statistical tests
+	      across four benchmarks.
+	\item \textbf{Method.} We propose a two-stage, training-free pipeline that
+	      combines Pre-LLM DPC-KNN merging with In-LLM FPS merging and avoids
+	      the iterative clustering of earlier merging variants.
+	\item \textbf{Evidence.} On LLaVA-1.5-7B with $K=64$, our method improves
+	      the average retention over PriorTR from 92.75\% to 97.02\%, cuts LLM
+	      prefill FLOPs by 15.8\% and activation memory by 26.7\%, and keeps
+	      prefill latency 1.8\% below PriorTR. We also analyze the trade-off in
+	      fine-grained OCR on TextVQA.
+\end{itemize}
+
+\section{Method}
+\label{sec:method}
+
+\textbf{Overview.}
+Given an image, the vision encoder and projector of LLaVA-1.5 produce $N=576$
+visual tokens $\{v_i\}_{i=1}^{N}\subset\mathbb{R}^{D}$. As shown in
+Fig.~\ref{fig:overview}, our pipeline has two stages. \emph{Stage~1} merges
+the visual tokens to $N'=288$ before they enter the LLM (Pre-LLM DPC-KNN
+merging). The first three decoder layers (layers $0$--$L$ with $L=2$,
+zero-indexed) process only these 288 tokens together with the instruction.
+\emph{Stage~2} operates at layer $L$ with PriorTR's score: it keeps
+$K_{\text{keep}}=36$ tokens untouched and appends $K_{\text{merge}}=28$
+representative tokens built from the high-scoring pruned ones (In-LLM FPS
+merging). The remaining layers $3$--$31$ therefore see
+$K=K_{\text{keep}}+K_{\text{merge}}=64$ visual tokens.
+Neither stage requires training or iterative re-clustering.
+
+\subsection{Preliminaries: PriorTR}
+\label{sec:priortr}
+The LLM input is $[V,\phi,X]$, where $V$ are the visual tokens occupying the
+index range $[i_s,i_e)$, $\phi$ is the newline separator at index $i_e$ that
+carries no task information, and $X$ are the instruction tokens. Let
+$A_{h,q,p}$ be the attention weight of head $h$ from query position $q$ to key
+position $p$ at layer $L$, and let $\mathrm{Agg}_h$ denote the average over
+heads. PriorTR estimates a task-agnostic \emph{prior} from the separator and a
+task-conditioned \emph{posterior} from the instruction,
+\begin{align}
+	\tilde Q_i                                  & = \mathrm{Agg}_h\!\left(A_{h,i_e,i_s+i}\right), &
+	Q_i                                         & = \frac{\tilde Q_i}{\sum_{k}\tilde Q_k},          \\
+	\tilde P_i                                  & = \frac{1}{|X|}\sum_{j\in X}
+	\mathrm{Agg}_h\!\left(A_{h,j,i_s+i}\right), &
+	P_i                                         & = \frac{\tilde P_i}{\sum_{k}\tilde P_k},
+\end{align}
+The importance score corrects the posterior by the prior,
+\begin{equation}
+	S_i = P_i\,\log\frac{P_i+\epsilon}{Q_i+\epsilon}
+	\label{eq:priortr}
+\end{equation}
+and the top-$K$ tokens are kept while the others are physically removed from
+the hidden states and the KV cache. We keep this scoring rule unchanged and
+only modify the sequence it operates on (Stage~1) and what is done with the
+discarded tokens (Stage~2).
+
+\subsection{Pre-LLM DPC-KNN Merging}
+\label{sec:dpcknn}
+PriorTR must run its first $L+1$ layers on all visual tokens, and its
+attention-based score cannot tell whether two tokens are near-duplicates. We
+therefore insert a similarity-based merging step on the projector output,
+before the LLM. We use density peak clustering~\cite{dpc,dpcknn} because it
+selects a fixed number of centers in a single, deterministic pass.
+
+All similarities and distances are computed in float32 on the normalized
+features $\hat v_i=v_i/\lVert v_i\rVert_2$, with
+$d_{ij}=\lVert\hat v_i-\hat v_j\rVert_2$. The local density of token $i$ is
+computed from its $k$ nearest neighbors (excluding $i$ itself),
+\begin{equation}
+	\rho_i=\exp\!\Big(-\frac{1}{k}\sum_{j\in\mathrm{KNN}_k(i)}d_{ij}^2\Big),
+\end{equation}
+and the separation $\delta_i$ is the distance to the nearest token of strictly
+higher density (or the maximum distance if none exists),
+\begin{equation}
+	\delta_i=
+	\begin{cases}
+		\min_{j:\,\rho_j>\rho_i}d_{ij}, & \exists\, j\ \text{s.t.}\ \rho_j>\rho_i, \\
+		\max_{j}d_{ij},                 & \text{otherwise.}
+	\end{cases}
+\end{equation}
+The $N'=288$ tokens with the largest $s_i=\rho_i\delta_i$ form the center set
+$\mathcal{C}$. Every non-center token $u$ is assigned to its nearest center
+$c^*(u)=\arg\min_{c\in\mathcal{C}}d_{uc}$, while each center is assigned to
+itself so that no cluster is empty. Each center is then replaced by the
+equal-weight average of itself and its members
+$\mathcal{M}(c)=\{u\notin\mathcal{C}\mid c^*(u)=c\}$, computed on the
+original (unnormalized) features,
+\begin{equation}
+	\tilde v_c=\frac{v_c+\sum_{u\in\mathcal{M}(c)}v_u}{1+|\mathcal{M}(c)|}.
+\end{equation}
+The 288 merged tokens are sorted by the original spatial
+index of their centers, which preserves the raster-scan order seen by the
+LLM. A tiny fixed tie-breaker is added to $\rho$, so the module is fully
+deterministic. The only hyperparameter we tune is $k$ (default $k=5$); the
+retain ratio is fixed to $0.5$. Halving the visual tokens also lowers the
+selection ratio faced by PriorTR from 9:1 to 4.5:1.
+
+\subsection{In-LLM FPS Merging}
+\label{sec:fps}
+At layer $L$, PriorTR gives scores $S_i$ (Eq.~\ref{eq:priortr}) over the
+$N'=288$ visual tokens with hidden states $h_i$. Instead of discarding all
+tokens outside the top-$K$, we split the budget into $K_{\text{keep}}$ tokens
+and $K_{\text{merge}}$ merged tokens.
+
+\textbf{Retained and candidate tokens.}
+The retained set $\mathcal{R}$ consists of the $K_{\text{keep}}$ tokens with
+the highest $S_i$, and their hidden states are left unmodified. Among the
+remaining $N'-K_{\text{keep}}$ tokens, the candidate set
+$\mathcal{C}_{\text{cand}}$ contains the $N_c$ tokens with the highest scores,
+\begin{equation}
+	N_c=\max\big(\lfloor\gamma\,(N'-K_{\text{keep}})\rfloor,\;K_{\text{merge}}\big),
+	\qquad \gamma=0.3,
+\end{equation}
+which gives $N_c=75$ for $K_{\text{keep}}=36$. Each candidate carries the
+weight $w_j=\max(S_j,0)$.
+
+\textbf{Farthest point sampling.}
+Visual hidden states at shallow layers share a strong common component, so we
+center the features before measuring cosine distances,
+\begin{equation}
+	z_j=\frac{h_j-\mu}{\lVert h_j-\mu\rVert_2+\epsilon},\qquad
+	\mu=\frac{1}{|\mathcal{V}|}\sum_{i\in\mathcal{V}}h_i ,
+\end{equation}
+where $\mathcal{V}$ is the set of visual tokens at layer $L$.
+The first pivot is the highest-scoring candidate, $p_0=\arg\max_{j}S_j$, and the following
+pivots are chosen greedily as the candidate farthest from all selected pivots,
+\begin{equation}
+	p_t=\arg\max_{j\in\mathcal{C}_{\text{cand}}}\ \min_{s<t}\big(1-z_j^{\top}z_{p_s}\big),
+	\qquad t=1,\dots,K_{\text{merge}}-1 .
+\end{equation}
+
+\textbf{Single assignment and merging.}
+Each candidate is assigned once to its most similar pivot,
+$m^*(j)=\arg\max_m z_j^{\top}z_{p_m}$, which defines the groups
+$\mathcal{C}_m=\{j\mid m^*(j)=m\}$. The $m$-th representative token is the
+score-weighted average of its group,
+\begin{equation}
+	\tilde h_m=\frac{\sum_{j\in\mathcal{C}_m}w_j\,h_j}{\sum_{j\in\mathcal{C}_m}w_j+\epsilon}.
+\end{equation}
+Every pivot is its own most similar token, so each group is non-empty.
+
+\textbf{Sequence, positions and KV cache.}
+Each representative token keeps the index of its pivot $p_m$. The final
+visual sequence $\{h_i\}_{i\in\mathcal{R}}\cup\{\tilde h_m\}_{m}$ is sorted by
+index and has length exactly $K$. For layers $0,\dots,L$, which have already
+processed all 288 tokens, we gather the cached keys, values and position ids
+at $\mathcal{R}\cup\{p_m\}$, so a representative token inherits the original
+cache entries of its pivot. These entries are never averaged, because they are
+already rotated by RoPE. Only the hidden states fed to layers $L{+}1,\dots,31$
+are replaced by $\tilde h_m$, from which those layers compute new keys and
+values.
+
+\textbf{Design choices.}
+The merged tokens are appended as independent slots rather than written back
+into retained tokens: in-place merging can only modify tokens that were already
+selected, and cannot recover regions that are far from every retained token.
+FPS with a single assignment replaces the iterative K-means used in earlier
+merging variants~\cite{priortr,sparsevlm}, avoiding the repeated centroid
+updates that slow down prefill in those variants.
+
+
+\subsection{Complexity}
+\label{sec:complexity}
+Stage~1 adds $2.72$~GFLOPs, compared with the $1.947$~TFLOPs of the LLM prefill.
+Stage~2 needs $K_{\text{merge}}-1=27$ sequential selection steps over
+$N_c\times D$ features plus two small matrix products. Because Stage~1 halves
+the sequence, $N_c$ drops from 162 to 75 and the cost from $0.115$ to
+$0.053$~GFLOPs. The sequence length after layer $L$ is $K=64$, identical to
+PriorTR, so the KV cache size is unchanged. The first three layers process 288
+instead of 576 visual tokens, which reduces the LLM prefill FLOPs by 15.8\%
+(Sec.~\ref{sec:efficiency}). Despite its small FLOPs, Stage~2 adds $3.7$--$4.0$~ms
+of measured prefill latency. We suspect the sequential FPS steps
+(kernel-launch overhead) but have not verified this with a profiler
+(Sec.~\ref{sec:limitations}).
+
 
 \section{Prepare Your Paper Before Styling}
 Before you begin to format your paper, first write and save the content as a
@@ -252,34 +465,13 @@ G.) thanks $\ldots$''. Instead, try ``R. B. G. thanks$\ldots$''. Put sponsor
 acknowledgments in the unnumbered footnote on the first page.
 
 \section*{References}
-
-Please number citations consecutively within brackets \cite{b1}. The
-sentence punctuation follows the bracket \cite{b2}. Refer simply to the reference
-number, as in \cite{b3}---do not use ``Ref. \cite{b3}'' or ``reference \cite{b3}'' except at
-the beginning of a sentence: ``Reference \cite{b3} was the first $\ldots$''
-
-Number footnotes separately in superscripts. Place the actual footnote at
-the bottom of the column in which it was cited. Do not put footnotes in the
-abstract or reference list. Use letters for table footnotes.
-
-Unless there are six authors or more give all authors' names; do not use
-``et al.''. Papers that have not been published, even if they have been
-submitted for publication, should be cited as ``unpublished'' \cite{b4}. Papers
-that have been accepted for publication should be cited as ``in press'' \cite{b5}.
-Capitalize only the first word in a paper title, except for proper nouns and
-element symbols.
-
-For papers published in translation journals, please give the English
-citation first, followed by the original foreign-language citation \cite{b6}.
-
 \begin{thebibliography}{00}
-	\bibitem{b1} G. Eason, B. Noble, and I. N. Sneddon, ``On certain integrals of Lipschitz-Hankel type involving products of Bessel functions,'' Phil. Trans. Roy. Soc. London, vol. A247, pp. 529--551, April 1955.
-	\bibitem{b2} J. Clerk Maxwell, A Treatise on Electricity and Magnetism, 3rd ed., vol. 2. Oxford: Clarendon, 1892, pp.68--73.
-	\bibitem{b3} I. S. Jacobs and C. P. Bean, ``Fine particles, thin films and exchange anisotropy,'' in Magnetism, vol. III, G. T. Rado and H. Suhl, Eds. New York: Academic, 1963, pp. 271--350.
-	\bibitem{b4} K. Elissa, ``Title of paper if known,'' unpublished.
-	\bibitem{b5} R. Nicole, ``Title of paper with only first word capitalized,'' J. Name Stand. Abbrev., in press.
-	\bibitem{b6} Y. Yorozu, M. Hirano, K. Oka, and Y. Tagawa, ``Electron spectroscopy studies on magneto-optical media and plastic substrate interface,'' IEEE Transl. J. Magn. Japan, vol. 2, pp. 740--741, August 1987 [Digests 9th Annual Conf. Magnetics Japan, p. 301, 1982].
-	\bibitem{b7} M. Young, The Technical Writer's Handbook. Mill Valley, CA: University Science, 1989.
+	\bibitem{llava}
+	\bibitem{zooprune}
+	\bibitem{transprune}
+	\bibitem{vlmpruner}
+	\bibitem{priortr}
+	\bibitem{pope}
 \end{thebibliography}
 \vspace{12pt}
 \color{red}
