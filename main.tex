@@ -9,14 +9,12 @@
 \usepackage[table]{xcolor}
 \usepackage{booktabs}
 \usepackage{array}
-\usepackage[UTF8]{ctex}
-\ctexset{
-bibname=References,
-figurename=Figure,
-tablename=Table,
-abstractname=Abstract
-}
-\setCJKmainfont{Noto Serif CJK TC}
+
+% 移除 ctex，改用 fontspec：完整保留 IEEEtran 原生字級、行距、縮排與 Fig./TABLE 標籤
+\usepackage{fontspec}
+\setmainfont{TeX Gyre Termes} % 還原 IEEE 標準 Times 字體（若系統未安裝，可改填 Times New Roman 或 Nimbus Roman）
+\newfontfamily\cjkfont{Noto Serif CJK TC}
+
 \def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
     T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
 
@@ -30,52 +28,55 @@ abstractname=Abstract
 \begin{document}
 
 \title{Image Token Pruning\\
-{\footnotesize
-Enhancing PriorTR with Pre-LLM DPC-KNN and In-LLM FPS Merging
-}
-}
+	\parbox[t]{\textwidth}{\centering
+		\large Enhancing PriorTR with Pre-LLM DPC-KNN and In-LLM FPS Merging\\[0.25em]
+		\normalsize Group 21}}
+
 \author{
-	\IEEEauthorblockN{莊正昌}
+	\IEEEauthorblockN{\cjkfont 莊正昌}
 	\IEEEauthorblockA{B13902015}
 	\and
-	\IEEEauthorblockN{黃崇睿}
+	\IEEEauthorblockN{\cjkfont 黃崇睿}
 	\IEEEauthorblockA{B13902136}
 	\and
-	\IEEEauthorblockN{黃顗文}
+	\IEEEauthorblockN{\cjkfont 黃顗文}
 	\IEEEauthorblockA{R15451002}
 	\and
-	\IEEEauthorblockN{莊紀勳}
+	\IEEEauthorblockN{\cjkfont 莊紀勳}
 	\IEEEauthorblockA{R15922052}
 }
 
 \maketitle
 
+
+
 \begin{figure*}[t]
 	\centering
 	\includegraphics[width=\textwidth]{./pictures/overview.png}
 	\caption{Overview of our pipeline. DPC-KNN first merges 576 visual tokens into 288
-		before the LLM, PriorTR then retains 36 tokens, and FPS merging appends 28
-		representatives built from high-scoring pruned tokens ($K=64$).}
+		before the LLM, PriorTR then retains 36 tokens, and FPS merging adds 28
+		representatives, built from high-scoring pruned tokens, as separate slots at
+		the positions of their pivots ($K=64$).}
 	\label{fig:overview}
 \end{figure*}
 \begin{abstract}
-	Vision-language models (VLMs) incur heavy computation and memory cost from
-	visual tokens. Token pruning can alleviate this, but accuracy drops
-	significantly under aggressive pruning. Attention-based hard pruning discards
-	not only redundant tokens but also subtle, task-relevant cues. For example,
-	PriorTR on LLaVA-1.5-7B keeps only 64 of 576 visual tokens and loses 15.8
-	points of POPE recall (63.3 vs.\ 79.1 unpruned). To address both accuracy and
-	efficiency, we propose two training-free modules on top of PriorTR that avoid
-	iterative clustering. Pre-LLM
-	DPC-KNN merging halves the visual tokens (576 to 288) before the LLM, removing
-	redundant background patches and shortening the early layers. In-LLM FPS
-	merging splits the 64-token budget into 36 retained tokens and 28 merged
-	representatives selected by farthest point sampling with a single assignment
-	step, replacing the iterative K-means used in prior merging variants. Across
-	four benchmarks, our method raises the average retention from 92.75\% to
-	97.02\%, reduces LLM prefill FLOPs by 15.8\% and activation memory by 26.7\%,
-	and keeps prefill latency slightly below PriorTR. Fine-grained OCR (TextVQA)
-	remains the main limitation.
+	Vision-language models (VLMs) incur heavy computational and memory costs from
+	visual tokens. Although token pruning alleviates this, aggressive pruning can
+	substantially degrade accuracy by discarding subtle, task-relevant cues
+	alongside redundant tokens, especially with attention-based hard pruning
+	methods. For instance, PriorTR on LLaVA-1.5-7B loses 15.8 points in POPE
+	recall (from 79.1 to 63.3) when keeping only 64 of 576 visual tokens. To
+	recover this accuracy loss without sacrificing efficiency, we extend PriorTR
+	with two training-free merging modules without iterative clustering. Pre-LLM
+	DPC-KNN merging halves visual tokens (576 to 288) before the LLM to merge
+	redundant patches and reduce early-layer computation. In-LLM FPS merging
+	partitions the target budget into retained tokens and merged representatives
+	selected via farthest point sampling with a single assignment step, replacing
+	the iterative K-means used in prior merging variants. Across four benchmarks,
+	our method raises average accuracy retention from 92.75\% to 97.02\%, reduces
+	LLM prefill FLOPs by 15.8\% and activation memory by 26.7\% relative to
+	PriorTR, and maintains slightly lower prefill latency. Fine-grained OCR
+	(TextVQA) remains the main limitation.
 \end{abstract}
 
 \section{Introduction}
@@ -93,16 +94,18 @@ operate: in the vision encoder, between the encoder and the LLM (Pre-LLM), or
 inside the LLM (In-LLM); in what they score: attention to the instruction,
 similarity or diversity among tokens, or token variation across layers; and in
 how they reduce: pruning discards tokens, while merging averages them into
-retained ones~\cite{zooprune,transprune,vlmpruner}. These choices trade off
+retained ones~\cite{zooprune,transprune,vlmpruner,sparsevlm}. These choices trade off
 against each other. Attention-based scores keep ``important'' tokens but
 ignore that the kept tokens may be near-duplicates, whereas similarity-based
 scores remove redundancy but are agnostic to the task.
 
-PriorTR~\cite{priortr} is a recent In-LLM, attention-based method that
+PriorTR (Prior-Corrected Token Reduction, ECCV 2026)~\cite{priortr} is a
+recent In-LLM, attention-based method that
 corrects the instruction-to-image attention by a prior estimated from a null
 token, and physically prunes to the top-$K$ tokens after an early layer. It is
 simple and fast, but at $K=64$ (a 9:1 reduction on LLaVA-1.5-7B) it retains
-only 92.8\% of the unpruned performance averaged over four benchmarks, and
+only 92.8\% of the unpruned performance averaged over four benchmarks (computed
+by us from the scores in the paper), and
 just 88.8\% on POPE~\cite{pope}, where recall collapses and the model becomes
 biased toward answering ``no''. We identify two problems. First, being
 attention-based, PriorTR cannot tell redundant tokens apart, so its budget is
@@ -115,14 +118,14 @@ latency benefit.
 We address both problems with two training-free modules that avoid iterative
 clustering (Fig.~\ref{fig:overview}). First, the Pre-LLM DPC-KNN module merges
 the 576 visual tokens into 288 by density-peak clustering before they enter the
-LLM. This removes redundant background early, eases PriorTR's selection
+LLM. This merges similar tokens early, eases PriorTR's selection
 pressure from 9:1 to 4.5:1, and halves the number of tokens in the early
 layers, which accelerates prefill and lowers peak memory. Second, the In-LLM
 FPS merging module splits the final budget of 64 into 36 tokens retained by
 PriorTR and 28 additional tokens, each a score-weighted average of
 high-scoring pruned tokens grouped by farthest point sampling with a single
-assignment step. These tokens are appended to the sequence, so the total length
-and the KV cache remain the same as PriorTR's. The two modules are
+assignment step. These tokens are added as separate slots at the positions of their pivots, so
+the total length and the KV cache remain the same as PriorTR's. The two modules are
 complementary: the first reduces redundancy, and the second recovers
 information that pruning would otherwise lose.
 
@@ -151,8 +154,9 @@ the visual tokens to $N'=288$ before they enter the LLM (Pre-LLM DPC-KNN
 merging). The first three decoder layers (layers $0$--$L$ with $L=2$,
 zero-indexed) process only these 288 tokens together with the instruction.
 \emph{Stage~2} operates at layer $L$ with PriorTR's score: it keeps
-$K_{\text{keep}}=36$ tokens untouched and appends $K_{\text{merge}}=28$
-representative tokens built from the high-scoring pruned ones (In-LLM FPS
+$K_{\text{keep}}=36$ tokens untouched and adds $K_{\text{merge}}=28$
+representative tokens, built from the high-scoring pruned ones, as separate slots
+at the positions of their pivots (In-LLM FPS
 merging). The remaining layers $3$--$31$ therefore see
 $K=K_{\text{keep}}+K_{\text{merge}}=64$ visual tokens.
 Neither stage requires training or iterative re-clustering.
@@ -195,7 +199,7 @@ single, deterministic pass.
 \begin{figure}[t]
 	\centering
 	\includegraphics[width=\columnwidth]{./pictures/dpc-knn.png}
-	\caption{Pre-LLM DPC-KNN merging. Each visual token receives a density
+	\caption{Illustrative example of Pre-LLM DPC-KNN merging. Each visual token receives a density
 		$\rho_i$ and a separation $\delta_i$; the 288 tokens with the largest
 		$\rho_i\delta_i$ become centers, and every other token is averaged into its
 		nearest center.}
@@ -244,8 +248,8 @@ and $K_{\text{merge}}$ merged tokens (Fig.~\ref{fig:fps}).
 	\caption{In-LLM FPS merging. PriorTR keeps the 36 highest-scoring tokens
 		unchanged. Among the pruned tokens, the 75 highest-scoring candidates are
 		grouped around 28 pivots chosen by farthest point sampling and merged by a
-		score-weighted average; the 28 merged tokens are appended to the
-		sequence.}
+		score-weighted average; the 28 merged tokens are added as separate
+		slots at the positions of their pivots.}
 	\label{fig:fps}
 \end{figure}
 
@@ -298,12 +302,14 @@ are replaced by $\tilde h_m$, from which those layers compute new keys and
 values.
 
 \textbf{Design choices.}
-The merged tokens are appended as independent slots rather than written back
-into retained tokens, so that they can represent regions that no retained
+The merged tokens are added as independent slots at the positions of their
+pivots rather than written back into retained tokens, so that they can represent regions that no retained
 token covers.
-FPS with a single assignment replaces the iterative K-means used in earlier
-merging variants~\cite{priortr,sparsevlm}, avoiding the repeated centroid
-updates that slow down prefill in those variants.
+This follows the PriorTR-with-merging variant described in the appendix of the
+PriorTR paper~\cite{priortr}, which keeps the highest-scoring tokens unchanged
+and lets merged tokens take part of the budget, but clusters the pruned tokens
+with iterative K-means. We keep this budget split and replace the K-means step
+with FPS and a single assignment step, avoiding repeated centroid updates.
 
 \subsection{Complexity}
 \label{sec:complexity}
@@ -346,7 +352,10 @@ Settings are selected by average retention, with TextVQA as a tie-breaker when
 two settings differ by less than 0.2 points and a check that POPE precision
 does not fall far below the unpruned model. The search used the same full
 evaluation sets that we report, so the reported numbers contain a selection
-bias. We use $k=5$ and $\Km=28$; $k=3$ is statistically indistinguishable
+bias. We use $k=5$ and $\Km=28$. Strictly, the tie-breaker rule would select $k=3$
+(96.83\% vs.\ 97.02\%, a difference of 0.19 points, with higher TextVQA: 55.67
+vs.\ 55.32). We keep $k=5$ because it was used throughout the $\Km$ search and
+the two settings are statistically indistinguishable
 (Sec.~\ref{sec:sensitivity}).
 
 \textbf{Efficiency and statistics.}
@@ -366,8 +375,9 @@ multiple-comparison correction. All settings are deterministic.
 \label{sec:main}
 
 Our run of PriorTR reaches an average retention of 92.75\% and POPE F1 of
-76.27, in line with the 92.8\% and 76.3 reported in the PriorTR
-paper~\cite{priortr}. Table~\ref{tab:ablation} shows that the combined method
+76.27, in line with the POPE F1 of 76.3 reported in the PriorTR
+paper~\cite{priortr}; averaging the four corresponding entries of its Table~1
+gives 92.8\%. Table~\ref{tab:ablation} shows that the combined method
 raises the average retention to 97.02\% ($+4.27$ points). POPE F1 increases
 from 76.27 to 83.58 and POPE recall from 63.27 to 75.18, MME from 1741.52 to
 1829.30, and MMBench from 60.82 to 62.54. Paired tests against PriorTR show
@@ -425,9 +435,10 @@ recovering real detections rather than a blind shift toward ``yes''.
 \textbf{TextVQA.}
 FPS merging alone gives the best TextVQA among the pruned settings (56.13),
 and adding DPC-KNN lowers it to 55.32 ($-0.82$, $[-1.60,-0.07]$ against FPS
-merging only). We suspect that merging 576 tokens into 288 before the LLM
-blurs fine-grained text that the later FPS step cannot fully restore
-(Sec.~\ref{sec:limitations}).
+merging only). DPC-KNN alone does not lower TextVQA (54.79 vs.\ 54.65 for PriorTR). A possible
+reason is that after DPC-KNN the FPS step has fewer candidates to merge ($N_c$
+drops from 162 to 75), so it may recover less text detail; we have not verified
+this (Sec.~\ref{sec:limitations}).
 
 \subsection{Efficiency}
 \label{sec:efficiency}
@@ -462,59 +473,17 @@ In the combined method the average retention is 96.83\% for $k{=}3$ and
 (TextVQA $+0.36$, $[-0.21,+0.90]$; MME $-18.2$, $[-56.5,+18.1]$; MMBench
 $p=0.84$ for $k{=}3$ relative to $k{=}5$), although $k{=}3$ is higher on
 TextVQA (55.67 vs.\ 55.32). Larger values are worse in the search stage
-($k{=}7$: 96.28\%, $k{=}9$: 96.29\%), and $k{=}7$ is significantly lower than
-$k{=}5$ on MME ($-45.6$). Full results are in Table~\ref{tab:k_sensitivity}
-(Appendix).
+($k{=}7$: about 96.27\%, $k{=}9$: about 96.28\%), and $k{=}7$ is significantly lower than
+$k{=}5$ on MME ($-45.6$). When DPC-KNN is used alone, $k{=}3$ has a slightly higher average retention
+(95.30\% vs.\ 94.90\%) and prefill is 0.4~ms faster (98.8 vs.\ 99.2~ms). Full
+results are in Table~\ref{tab:k_sensitivity}.
 
 \textbf{Merged budget $\Km$.}
-With $k{=}5$, the average retention rises from 95.13\% at $\Km{=}8$ to 97.03\%
-at $\Km{=}28$ in the search stage, which used an earlier unpruned reference
-(hence the second-decimal difference to 97.02\%). The step from 24 to 28
+With $k{=}5$, the average retention rises from about 95.12\% at $\Km{=}8$ to 97.02\%
+at $\Km{=}28$ (values for $\Km<28$ are approximate). The step from 24 to 28
 comes mainly from MME ($+36.3$, $[+3.0,+71.0]$). Larger values do not help:
 $\Km{=}32$ and $36$ reach 96.85\% and 96.63\%, with confidence intervals
 relative to $\Km{=}28$ that include zero on all four benchmarks.
-
-\textbf{Other Pre-LLM methods.}
-Replacing DPC-KNN with other single-pass Pre-LLM methods (ToMe-style bipartite
-merging, DART-style random-pivot pruning or merging) improves POPE less and
-gives a lower average retention at almost the same latency
-(Appendix, Table~\ref{tab:mechanisms}).
-
-\section{Limitations}
-\label{sec:limitations}
-
-\textbf{Fine-grained OCR.}
-Pre-LLM merging improves POPE substantially, but it limits the gains on
-TextVQA. The combined method scores 55.32 on TextVQA, below FPS merging alone
-(56.13) and significantly below the unpruned model ($-2.91$). We suspect that
-merging 576 tokens into 288 before the LLM averages similar local character
-patches and blurs the high-frequency stroke details needed to read small text,
-which sets an upper bound on the TextVQA score. We have not verified this
-explanation. A smaller neighborhood ($k{=}3$) reaches 55.67, but its
-difference to $k{=}5$ is not significant.
-
-\textbf{Latency of iterative FPS.}
-Although FPS merging needs little compute (0.115 GFLOPs, or 0.053 GFLOPs after
-Stage~1), it adds a measurable wall-clock delay of 3.7--4.0~ms to prefill, so
-the combined method is only 1.8\% faster than PriorTR despite using 15.8\%
-fewer FLOPs. We suspect that the 27 sequential steps of greedy farthest point
-sampling incur kernel-launch overhead rather than being compute-bound, but we
-have not confirmed this with a profiler.
-
-\section{Appendix}
-\label{sec:appendix}
-This appendix contains two additional experiments that complement
-Sec.~\ref{sec:sensitivity}: the full results for the number of neighbors $k$
-and a comparison of Pre-LLM mechanisms. Settings follow Sec.~\ref{sec:setup}.
-
-\subsection{Number of Neighbors $k$}
-\label{app:k}
-Table~\ref{tab:k_sensitivity} gives the results behind the $k$ analysis in
-Sec.~\ref{sec:sensitivity}. When DPC-KNN is used alone, $k{=}3$ has a slightly
-higher average retention (95.30\% vs.\ 94.90\%) and prefill is 0.4~ms faster
-(98.8 vs.\ 99.2~ms). In the combined method, $k{=}5$ is slightly higher
-(97.02\% vs.\ 96.83\%), and the two settings are not significantly different
-on any benchmark.
 
 \begin{table*}[t]
 	\caption{Sensitivity to the number of neighbors $k$ in DPC-KNN ($K=64$, Colab
@@ -537,7 +506,7 @@ on any benchmark.
 \end{table*}
 
 \subsection{Comparison of Pre-LLM Mechanisms}
-\label{app:mechanisms}
+\label{sec:mechanisms}
 To check that DPC-KNN is a good choice for Stage~1, we replace it with other
 simple, single-pass Pre-LLM methods at the same 576$\to$288 setting, followed
 by PriorTR (Table~\ref{tab:mechanisms}): bipartite soft matching as in
@@ -558,7 +527,7 @@ TextVQA gain ($+0.76$, $[+0.01,+1.49]$). All variants lower POPE precision by
 $2.21$--$2.22\times$) although the module cost ranges from 0.04 to 2.72
 GFLOPs. Notably, even DART-prune, which only removes tokens, raises POPE recall
 significantly, so the benefit is not only due to preserving information through
-merging. We hypothesize that removing duplicated background early changes the
+merging. We hypothesize that removing duplicated tokens early changes the
 attention in the first layers and hence the ranking by PriorTR's score, but we
 have not verified this.
 
@@ -587,9 +556,27 @@ have not verified this.
 		\end{tabular}}
 \end{table*}
 
-\section*{Contribution}
-% TODO: add the link to our source code here once it is ready.
+\section{Limitations}
+\label{sec:limitations}
 
+\textbf{Fine-grained OCR.}
+Pre-LLM merging improves POPE substantially, but it limits the gains on
+TextVQA. The combined method scores 55.32 on TextVQA, below FPS merging alone
+(56.13) and significantly below the unpruned model ($-2.91$). DPC-KNN alone does not lower TextVQA (54.79 vs.\ 54.65 for PriorTR). A possible
+reason is that after DPC-KNN the FPS step has fewer candidates to merge ($N_c$
+drops from 162 to 75), so it may recover less text detail; we have not verified
+this. A smaller neighborhood ($k{=}3$) reaches 55.67, but its
+difference to $k{=}5$ is not significant.
+
+\textbf{Latency of iterative FPS.}
+Although FPS merging needs little compute (0.115 GFLOPs, or 0.053 GFLOPs after
+Stage~1), it adds a measurable wall-clock delay of 3.7--4.0~ms to prefill, so
+the combined method is only 1.8\% faster than PriorTR despite using 15.8\%
+fewer FLOPs. We suspect that the 27 sequential steps of greedy farthest point
+sampling incur kernel-launch overhead rather than being compute-bound, but we
+have not confirmed this with a profiler.
+
+\section{Contribution}
 \textbf{Obtained from others.}
 Our code base starts from the official PriorTR implementation~\cite{priortr}
 (\texttt{github.com/CodeChildCZJ/PriorTR}, commit \texttt{e442a4c},
@@ -617,7 +604,7 @@ highest-scoring tokens are kept unchanged and merged tokens take part of the
 budget) but replaces its iterative K-means by farthest point
 sampling~\cite{fps} with a single assignment step. The Pre-LLM DPC-KNN module
 adapts density peak clustering~\cite{dpc,dpcknn} to a single pass before the
-LLM, and the ToMe-style and DART-style variants of the appendix adapt the ideas
+LLM, and the ToMe-style and DART-style variants of the Pre-LLM comparison (Sec.~\ref{sec:mechanisms}) adapt the ideas
 of ToMe~\cite{tome} and DART~\cite{dart} in the same way. These are our own
 implementations, and no code from the official repositories of these methods is
 used.
@@ -627,10 +614,6 @@ each method with a separate loop-based reference implementation, the
 statistical analysis (paired bootstrap, McNemar's test) and the efficiency
 measurements are ours as well, and all experiments, parameter sweeps and their
 interpretation were carried out by the team.
-% Optional, only if the team decides to disclose it:
-% AI coding assistants were used to help write and test the code and the
-% analysis scripts under our direction; the experimental design, the choice of
-% methods and the interpretation of the results are our own.
 
 \begin{table*}[t]
 	\caption{Our implementation. Paths are relative to
@@ -639,16 +622,16 @@ interpretation were carried out by the team.
 	\label{tab:contrib}
 	\centering
 	\footnotesize
-	\begin{tabular}{@{}p{0.34\textwidth}p{0.34\textwidth}p{0.26\textwidth}@{}}
+	\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.27\textwidth}>{\raggedright\arraybackslash}p{0.38\textwidth}>{\raggedright\arraybackslash}p{0.29\textwidth}@{}}
 		\toprule
-		Component                                               & File                                                                                                                                           & Note                                                                       \\
+		Component                                               & File                                                                                                                                           & Note                                                                                                            \\
 		\midrule
-		Hooks into the official code                            & \texttt{config.py}, \texttt{model/vtr\_llava.py}, \texttt{strategy/priortr.py}, \texttt{model/prunable\_llama.py}                              & New settings and calls to the new modules (+227/$-$2 lines)                \\
-		Pre-LLM DPC-KNN merging (E5D)                           & \texttt{pre\_llm.py}                                                                                                                           & Also ToMe-style (E5A) and DART-style (E5B, E5C) variants for the appendix  \\
-		In-LLM FPS merging (E4-3B)                              & \texttt{model/merge\_modes.py}                                                                                                                 & Same file holds E4-2 and E4-3A                                             \\
-		Combined pipeline                                       & (configuration only)                                                                                                                           & DPC-KNN followed by FPS merging                                            \\
-		Further variants, not part of the final method (E1--E4) & \texttt{strategy/posterior\_window.py}, \texttt{strategy/score\_offset.py}, \texttt{strategy/grid\_select.py}, \texttt{model/merge\_pruned.py} & Explored, not reported                                                     \\
-		Evaluation and analysis                                 & \texttt{scripts/}                                                                                                                              & Run scripts, subset tasks, CPU checks, statistics, efficiency measurements \\
+		Hooks into the official code                            & \texttt{config.py}, \texttt{model/vtr\_llava.py}, \texttt{strategy/priortr.py}, \texttt{model/prunable\_llama.py}                              & New settings and calls to the new modules (+227/$-$2 lines)                                                     \\
+		Pre-LLM DPC-KNN merging (E5D)                           & \texttt{pre\_llm.py}                                                                                                                           & Also ToMe-style (E5A) and DART-style (E5B, E5C) variants for the Pre-LLM comparison (Sec.~\ref{sec:mechanisms}) \\
+		In-LLM FPS merging (E4-3B)                              & \texttt{model/merge\_modes.py}                                                                                                                 & Same file holds E4-2 and E4-3A                                                                                  \\
+		Combined pipeline                                       & (configuration only)                                                                                                                           & DPC-KNN followed by FPS merging                                                                                 \\
+		Further variants, not part of the final method (E1--E4) & \texttt{strategy/posterior\_window.py}, \texttt{strategy/score\_offset.py}, \texttt{strategy/grid\_select.py}, \texttt{model/merge\_pruned.py} & Explored, not reported                                                                                          \\
+		Evaluation and analysis                                 & \texttt{scripts/}                                                                                                                              & Run scripts, subset tasks, CPU checks, statistics, efficiency measurements                                      \\
 		\bottomrule
 	\end{tabular}
 \end{table*}
@@ -672,6 +655,5 @@ interpretation were carried out by the team.
 	\bibitem{textvqa} A. Singh \emph{et al.}, ``Towards VQA models that can read,'' in \emph{Proc. CVPR}, 2019.
 	\bibitem{mmbench} Y. Liu \emph{et al.}, ``MMBench: Is your multi-modal model an all-around player?'' in \emph{Proc. ECCV}, 2024.
 \end{thebibliography}
-
 \vspace{12pt}
 \end{document}
