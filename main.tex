@@ -48,8 +48,6 @@
 
 \maketitle
 
-
-
 \begin{figure*}[t]
 	\centering
 	\includegraphics[width=\textwidth]{./pictures/overview.png}
@@ -67,12 +65,12 @@
 	methods. For instance, PriorTR on LLaVA-1.5-7B loses 15.8 points in POPE
 	recall (from 79.1 to 63.3) when keeping only 64 of 576 visual tokens. To
 	recover this accuracy loss without sacrificing efficiency, we extend PriorTR
-	with two training-free merging modules without iterative clustering. Pre-LLM
+	with two training-free merging modules that need no iterative clustering. Pre-LLM
 	DPC-KNN merging halves visual tokens (576 to 288) before the LLM to merge
 	redundant patches and reduce early-layer computation. In-LLM FPS merging
 	partitions the target budget into retained tokens and merged representatives
-	selected via farthest point sampling with a single assignment step, replacing
-	the iterative K-means used in prior merging variants. Across four benchmarks,
+	selected via farthest point sampling with a single assignment step, which
+	requires no iterative centroid updates. Across four benchmarks,
 	our method raises average accuracy retention from 92.75\% to 97.02\%, reduces
 	LLM prefill FLOPs by 15.8\% and activation memory by 26.7\% relative to
 	PriorTR, and maintains slightly lower prefill latency. Fine-grained OCR
@@ -110,10 +108,9 @@ just 88.8\% on POPE~\cite{pope}, where recall collapses and the model becomes
 biased toward answering ``no''. We identify two problems. First, being
 attention-based, PriorTR cannot tell redundant tokens apart, so its budget is
 partly spent on near-duplicates. Second, hard pruning permanently removes
-secondary regions that carry object-level evidence. Merging the dropped tokens
-into the retained ones is reported to recover accuracy~\cite{priortr}, but the
-clustering step used in prior merging variants is iterative and erodes the
-latency benefit.
+secondary regions that carry object-level evidence. Adding merged
+representatives of the dropped tokens is reported to recover accuracy on video
+benchmarks~\cite{priortr}.
 
 We address both problems with two training-free modules that avoid iterative
 clustering (Fig.~\ref{fig:overview}). First, the Pre-LLM DPC-KNN module merges
@@ -132,8 +129,9 @@ information that pruning would otherwise lose.
 Our main contributions are as follows.
 \begin{itemize}
 	\item \textbf{Method.} We propose a two-stage, training-free pipeline that
-	      combines Pre-LLM DPC-KNN merging with In-LLM FPS merging and avoids
-	      the iterative K-means clustering of earlier merging variants.
+	      combines Pre-LLM DPC-KNN merging with In-LLM FPS merging and needs
+	      no iterative clustering: FPS with a single assignment step replaces
+	      repeated centroid updates.
 	\item \textbf{Evidence.} On LLaVA-1.5-7B with $K=64$, our method improves
 	      the average retention over PriorTR from 92.75\% to 97.02\%, cuts LLM
 	      prefill FLOPs by 15.8\% and activation memory by 26.7\%, and keeps
@@ -305,11 +303,13 @@ values.
 The merged tokens are added as independent slots at the positions of their
 pivots rather than written back into retained tokens, so that they can represent regions that no retained
 token covers.
-This follows the PriorTR-with-merging variant described in the appendix of the
-PriorTR paper~\cite{priortr}, which keeps the highest-scoring tokens unchanged
-and lets merged tokens take part of the budget, but clusters the pruned tokens
-with iterative K-means. We keep this budget split and replace the K-means step
-with FPS and a single assignment step, avoiding repeated centroid updates.
+This is inspired by the PriorTR+Merging variant described in the appendix of
+the PriorTR paper~\cite{priortr}, which keeps the top-scoring tokens, takes the
+top 30\% of the remaining tokens as merge candidates and adds one representative
+token per cluster. We keep these two rules. The fixed split of the budget into
+$K_{\text{keep}}$ and $K_{\text{merge}}$, the pivot selection by FPS with a
+single assignment step, the score-weighted average, and the placement of each
+merged token at the position of its pivot are our own design.
 
 \subsection{Complexity}
 \label{sec:complexity}
@@ -576,7 +576,7 @@ fewer FLOPs. We suspect that the 27 sequential steps of greedy farthest point
 sampling incur kernel-launch overhead rather than being compute-bound, but we
 have not confirmed this with a profiler.
 
-\section{Contribution}
+\section*{Contribution}
 \textbf{Obtained from others.}
 Our code base starts from the official PriorTR implementation~\cite{priortr}
 (\texttt{github.com/CodeChildCZJ/PriorTR}, commit \texttt{e442a4c},
@@ -597,12 +597,16 @@ Table~\ref{tab:contrib}. We modified four files of the official source (227
 lines added, 2 removed) only to expose the new settings and to call the new
 modules. With all new settings left at their defaults, the outputs are
 identical to those of the official code (checked on a 900-question comparison).
-The official repository contains no token-merging module, so the FPS merging
-module is implemented from scratch. It follows the structure of PriorTR with
-merging described in the appendix of the PriorTR paper~\cite{priortr} (the
-highest-scoring tokens are kept unchanged and merged tokens take part of the
-budget) but replaces its iterative K-means by farthest point
-sampling~\cite{fps} with a single assignment step. The Pre-LLM DPC-KNN module
+The LLaVA part of the official repository, which we build on,
+contains no token-merging code
+(its Qwen3-VL part has a density-peak merging function for the SparseVLM baseline,
+which we neither call nor modify).
+It is inspired by the PriorTR+Merging variant
+described in the appendix of the PriorTR paper~\cite{priortr}, from which we keep
+the top-scoring tokens and the top-30\% candidate rule. The fixed budget split,
+the pivot selection by farthest point sampling~\cite{fps} with a single
+assignment step, the score-weighted average and the placement at the pivot
+position are our own design. The Pre-LLM DPC-KNN module
 adapts density peak clustering~\cite{dpc,dpcknn} to a single pass before the
 LLM, and the ToMe-style and DART-style variants of the Pre-LLM comparison (Sec.~\ref{sec:mechanisms}) adapt the ideas
 of ToMe~\cite{tome} and DART~\cite{dart} in the same way. These are our own
@@ -614,6 +618,10 @@ each method with a separate loop-based reference implementation, the
 statistical analysis (paired bootstrap, McNemar's test) and the efficiency
 measurements are ours as well, and all experiments, parameter sweeps and their
 interpretation were carried out by the team.
+% Optional, only if the team decides to disclose it:
+% AI coding assistants were used to help write and test the code and the
+% analysis scripts under our direction; the experimental design, the choice of
+% methods and the interpretation of the results are our own.
 
 \begin{table*}[t]
 	\caption{Our implementation. Paths are relative to
